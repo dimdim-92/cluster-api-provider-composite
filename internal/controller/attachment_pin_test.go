@@ -177,9 +177,14 @@ func TestAttachmentProviderIdentityDiagnostics(t *testing.T) {
 			previous.Retired = retired
 			p.UID = "replacement-provider"
 			bindings := attachmentBindings{Version: 1, Providers: map[string]*attachmentBinding{p.Name: previous}}
-			plan := newAttachmentPlan([]infrav1.CompositeProvider{*p}, bindings)
+			providers := []infrav1.CompositeProvider{*p, {ObjectMeta: metav1.ObjectMeta{
+				Name: "later", Annotations: map[string]string{"cluster.x-k8s.io/paused": ""},
+			}}}
+			plan := newAttachmentPlan(providers, bindings)
 			r := &CompositeClusterReconciler{}
-			failure := r.prepareAttachmentPlans(t.Context(), cc, []infrav1.CompositeProvider{*p}, plan)
+			selection := r.prepareAttachmentPlans(t.Context(), cc, providers, plan)
+			require.Len(t, plan.providers, 2, "one identity failure must not stop later attachment preparation")
+			failure := plan.providers[0].failure
 			require.NotNil(t, failure)
 			require.ErrorIs(t, failure.cause, errProfileMismatch)
 			assert.Equal(t, infrav1.ProfileMismatchReason, failure.reason)
@@ -199,7 +204,9 @@ func TestAttachmentProviderIdentityDiagnostics(t *testing.T) {
 			assert.ErrorIs(t, safe, errProfileMismatch)
 			assert.Equal(t, message, safe.Error())
 			assert.NotContains(t, safe.Error(), "RAW-SECRET")
-			assert.Empty(t, plan.providers)
+			assert.True(t, plan.providers[1].paused)
+			assert.Nil(t, plan.providers[1].failure)
+			assert.Equal(t, bindings, selection)
 			assert.Equal(t, previous, plan.bindings.Providers[p.Name])
 		})
 	}
@@ -275,7 +282,9 @@ func TestPinDiagnosticsBoundAndAllowlistUntrustedIdentities(t *testing.T) {
 		attachmentBindings{Version: 1, Providers: map[string]*attachmentBinding{p.Name: previous}},
 	)
 	r := &CompositeClusterReconciler{}
-	failure := r.prepareAttachmentPlans(t.Context(), cc, []infrav1.CompositeProvider{*p}, plan)
+	r.prepareAttachmentPlans(t.Context(), cc, []infrav1.CompositeProvider{*p}, plan)
+	require.Len(t, plan.providers, 1)
+	failure := plan.providers[0].failure
 	require.NotNil(t, failure)
 	message := attachmentDiagnostic(failure)
 	assert.Contains(t, message, "UID mismatch")

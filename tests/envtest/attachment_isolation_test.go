@@ -143,6 +143,60 @@ func TestProviderAttachment_IsolatesPinFailureFromNewAndRecoveredProviders(t *te
 	requireCondition(t, getProviderAttachment(t, first).Status.Conditions, infrav1.ReadyCondition, metav1.ConditionTrue, infrav1.ReadyReason)
 }
 
+func TestProviderAttachment_IsolatesRetiredNameWithSemanticSiblingPin(t *testing.T) {
+	canonicalProfile := isolationProfile(t, "zone-canonical")
+	regionalProfile := isolationProfile(t, "zone-regional")
+	newProfile := isolationProfile(t, "zone-new")
+	cluster := newCAPICluster(t, newNamespace(t), "retired-name-isolation")
+	cc := newCompositeCluster(t, cluster, infrav1.CompositeClusterSpec{})
+	setEndpoint(t, cc, cluster, "192.0.2.84", 6443)
+	regionalName := cc.Name + "-regional"
+	regional := createProviderAttachment(t, cc, regionalProfile.Name, "a-regional", map[string]any{"infraClusterName": regionalName})
+	canonical := createProviderAttachment(t, cc, canonicalProfile.Name, "b-canonical")
+	r := newClusterReconciler()
+	_, cc, err := reconcileCluster(t, r, cc)
+	require.NoError(t, err)
+	require.NoError(t, k8s.Delete(t.Context(), regional))
+	require.Eventually(t, func() bool {
+		_, _, reconcileErr := reconcileCluster(t, r, cc)
+		return reconcileErr == nil && apierrors.IsNotFound(k8s.Get(t.Context(), client.ObjectKeyFromObject(regional), &infrav1.CompositeProvider{}))
+	}, 5*time.Second, 50*time.Millisecond)
+	require.NoError(t, k8s.Get(t.Context(), client.ObjectKeyFromObject(cc), cc))
+	retiredRecord := attachmentRecord(t, cc)[regional.GetName()]
+	require.Contains(t, string(retiredRecord), `"retired":true`)
+	provider := getProviderAttachment(t, canonical)
+	canonicalPin := provider.Annotations[infrav1.ProviderBindingAnnotation]
+	provider.Annotations[infrav1.ProviderBindingAnnotation] = canonicalPin + "\n"
+	require.NoError(t, k8s.Update(t.Context(), provider))
+	markFakeClusterReady(t, cc.Namespace, cc.Name)
+	replacement := createProviderAttachment(t, cc, regionalProfile.Name, regional.GetName(), map[string]any{"infraClusterName": regionalName})
+	newName := cc.Name + "-new"
+	added := createProviderAttachment(t, cc, newProfile.Name, "c-new", map[string]any{"infraClusterName": newName})
+	_, cc, err = reconcileCluster(t, r, cc)
+	require.NoError(t, err)
+	failed := getProviderAttachment(t, replacement)
+	requireCondition(t, failed.Status.Conditions, infrav1.ReadyCondition, metav1.ConditionFalse, infrav1.ProfileMismatchReason)
+	message := condition(failed.Status.Conditions, infrav1.ReadyCondition).Message
+	for _, evidence := range []string{"retired", "reserved", "CompositeCluster", string(regional.GetUID()), string(failed.UID)} {
+		assert.Contains(t, message, evidence)
+	}
+	assert.Empty(t, failed.Annotations[infrav1.ProviderBindingAnnotation])
+	assert.Empty(t, failed.Finalizers)
+	assert.Empty(t, failed.OwnerReferences)
+	assert.JSONEq(t, string(retiredRecord), string(attachmentRecord(t, cc)[regional.GetName()]))
+	assert.Nil(t, getUnstructured(t, fakeClusterGVK, cc.Namespace, regionalName))
+	assert.Nil(t, getUnstructured(t, kubeadmConfigTemplateGVK, cc.Namespace, cc.Name+"-a-regional"))
+	recovered := getProviderAttachment(t, canonical)
+	requireCondition(t, recovered.Status.Conditions, infrav1.ReadyCondition, metav1.ConditionTrue, infrav1.ReadyReason)
+	assert.Equal(t, canonicalPin, recovered.Annotations[infrav1.ProviderBindingAnnotation])
+	newProvider := getProviderAttachment(t, added)
+	assert.NotEmpty(t, newProvider.Annotations[infrav1.ProviderBindingAnnotation])
+	assert.Contains(t, newProvider.Finalizers, infrav1.ProviderAttachmentFinalizer)
+	require.NotNil(t, getUnstructured(t, fakeClusterGVK, cc.Namespace, newName))
+	require.NotNil(t, getUnstructured(t, kubeadmConfigTemplateGVK, cc.Namespace, cc.Name+"-c-new"))
+	requireCondition(t, cc.Status.Conditions, infrav1.ReadyCondition, metav1.ConditionTrue, infrav1.ReadyReason)
+}
+
 func TestProviderAttachment_IsolatesUnavailableProfilesAndReportsEveryFailure(t *testing.T) {
 	profile := isolationProfile(t, "zone-valid")
 	cluster := newCAPICluster(t, newNamespace(t), "unavailable-attachments")
